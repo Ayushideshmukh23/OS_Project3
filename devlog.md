@@ -11,3 +11,7 @@ Implemented `create`, single-block read/write helpers, and one-node encoding/dec
 ## 2026-12-07 14:46:42 CST — Start
 
 Goal: implement validated `insert` and `search` commands for the degree-10 on-disk B-tree, including root and internal splits, parent-link updates, persistence tests, and the three-node memory limit. I will stop before `load`, `print`, or `extract`.
+
+## 2026-12-07 14:50:34 CST — End
+
+Implemented `insert` and `search` with top-down root, leaf, and non-root internal splits; header allocation and moved-child parent IDs stay synchronized while at most three nodes are live. All 12 unit tests passed, including the five original tests, split structure, separate CLI persistence, errors, and uint64 boundaries; a 1,000-key randomized stress check and compilation/whitespace checks also passed. The assignment files did not specify duplicate handling, so duplicates are rejected without changing the index. No known defects remain in this scope; `load`, `print`, and `extract` are intentionally next-session work.
