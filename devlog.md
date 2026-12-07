@@ -7,3 +7,7 @@ Goal: define and test the 512-byte index format, implement `create`, and add blo
 ## 2026-12-06 16:02:21 CST — End
 
 Implemented `create`, single-block read/write helpers, and one-node encoding/decoding with unsigned big-endian fields. All five unit tests passed, covering exact header bytes and size, overwrite refusal with unchanged data, block I/O, incomplete-block errors, and node layout/round-tripping; compilation and whitespace checks also passed. Next: design and implement insert and search in a later session, including B-tree split behavior and its tests.
+
+## 2026-12-07 14:46:42 CST — Start
+
+Goal: implement validated `insert` and `search` commands for the degree-10 on-disk B-tree, including root and internal splits, parent-link updates, persistence tests, and the three-node memory limit. I will stop before `load`, `print`, or `extract`.
