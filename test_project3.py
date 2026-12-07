@@ -10,6 +10,15 @@ import project3
 PROJECT_SCRIPT = Path(__file__).with_name("project3.py")
 
 
+def run_cli(*arguments):
+    return subprocess.run(
+        [sys.executable, str(PROJECT_SCRIPT), *map(str, arguments)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
 class CreateIndexTests(unittest.TestCase):
     def test_create_writes_exact_header_and_one_block(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -89,6 +98,143 @@ class NodeEncodingTests(unittest.TestCase):
         self.assertEqual(encoded[:488], expected_prefix)
         self.assertEqual(encoded[488:], bytes(24))
         self.assertEqual(project3.decode_node(encoded), node)
+
+
+class InsertSearchTests(unittest.TestCase):
+    def test_empty_tree_and_missing_key_search(self):
+        with tempfile.TemporaryDirectory() as directory:
+            index_path = Path(directory) / "index.bin"
+            project3.create_index(index_path)
+
+            empty_result = run_cli("search", index_path, 10)
+            self.assertEqual(empty_result.returncode, 1)
+            self.assertIn("not found", empty_result.stdout)
+
+            project3.insert_index(index_path, 10, 100)
+            missing_result = run_cli("search", index_path, 11)
+            self.assertEqual(missing_result.returncode, 1)
+            self.assertIn("not found", missing_result.stdout)
+
+    def test_root_split_and_promoted_key_search(self):
+        with tempfile.TemporaryDirectory() as directory:
+            index_path = Path(directory) / "index.bin"
+            project3.create_index(index_path)
+            for key in range(20):
+                project3.insert_index(index_path, key, key + 1000)
+
+            with index_path.open("rb") as index_file:
+                root_id, next_id = project3._read_header(index_file)
+                root = project3._read_node(index_file, root_id)
+                self.assertEqual(root.key_count, 1)
+                self.assertEqual(root.keys[0], 9)
+                self.assertEqual(next_id, 4)
+                left = project3._read_node(index_file, root.children[0])
+                right = project3._read_node(index_file, root.children[1])
+                self.assertEqual(left.parent_id, root_id)
+                self.assertEqual(right.parent_id, root_id)
+
+            self.assertEqual(project3.search_index(index_path, 9), (9, 1009))
+            self.assertEqual(project3.search_index(index_path, 19), (19, 1019))
+
+    def test_non_root_internal_split_updates_moved_children(self):
+        with tempfile.TemporaryDirectory() as directory:
+            index_path = Path(directory) / "index.bin"
+            project3.create_index(index_path)
+            for key in range(400):
+                project3.insert_index(index_path, key, key * 7)
+
+            with index_path.open("rb") as index_file:
+                root_id, _ = project3._read_header(index_file)
+                root = project3._read_node(index_file, root_id)
+                self.assertGreaterEqual(root.key_count, 2)
+                promoted_keys = tuple(root.keys[: root.key_count])
+                internal_ids = tuple(root.children[: root.key_count + 1])
+                del root
+
+                for internal_id in internal_ids:
+                    internal = project3._read_node(index_file, internal_id)
+                    self.assertNotEqual(internal.children[0], 0)
+                    child_ids = tuple(
+                        internal.children[: internal.key_count + 1]
+                    )
+                    del internal
+                    for child_id in child_ids:
+                        child = project3._read_node(index_file, child_id)
+                        self.assertEqual(child.parent_id, internal_id)
+                        del child
+
+            for key in promoted_keys:
+                self.assertEqual(project3.search_index(index_path, key), (key, key * 7))
+            self.assertEqual(project3.search_index(index_path, 399), (399, 2793))
+
+    def test_data_persists_across_cli_invocations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            index_path = Path(directory) / "index.bin"
+            self.assertEqual(run_cli("create", index_path).returncode, 0)
+            for key in range(20):
+                result = run_cli("insert", index_path, key, key + 500)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+            promoted = run_cli("search", index_path, 9)
+            last = run_cli("search", index_path, 19)
+            self.assertEqual(promoted.returncode, 0, promoted.stderr)
+            self.assertEqual(promoted.stdout.strip(), "9 509")
+            self.assertEqual(last.returncode, 0, last.stderr)
+            self.assertEqual(last.stdout.strip(), "19 519")
+
+    def test_duplicate_key_is_rejected_without_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            index_path = Path(directory) / "index.bin"
+            project3.create_index(index_path)
+            project3.insert_index(index_path, 7, 70)
+            before = index_path.read_bytes()
+
+            result = run_cli("insert", index_path, 7, 700)
+
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("already exists", result.stderr)
+            self.assertEqual(index_path.read_bytes(), before)
+
+    def test_unsigned_64_bit_boundaries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            index_path = Path(directory) / "index.bin"
+            maximum = (1 << 64) - 1
+            self.assertEqual(run_cli("create", index_path).returncode, 0)
+            self.assertEqual(run_cli("insert", index_path, 0, maximum).returncode, 0)
+            self.assertEqual(run_cli("insert", index_path, maximum, 0).returncode, 0)
+
+            low = run_cli("search", index_path, 0)
+            high = run_cli("search", index_path, maximum)
+            self.assertEqual(low.returncode, 0, low.stderr)
+            self.assertEqual(high.returncode, 0, high.stderr)
+            self.assertEqual(low.stdout.strip(), f"0 {maximum}")
+            self.assertEqual(high.stdout.strip(), f"{maximum} 0")
+
+    def test_invalid_arguments_and_invalid_indexes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory_path = Path(directory)
+            index_path = directory_path / "index.bin"
+            project3.create_index(index_path)
+
+            for arguments in (
+                ("insert", index_path, -1, 0),
+                ("insert", index_path, 0, 1 << 64),
+                ("search", index_path, "not-a-number"),
+                ("insert", index_path, 1),
+            ):
+                result = run_cli(*arguments)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("error", result.stderr.lower())
+
+            missing = run_cli("search", directory_path / "missing.bin", 1)
+            self.assertEqual(missing.returncode, 1)
+            self.assertIn("error", missing.stderr.lower())
+
+            invalid_path = directory_path / "invalid.bin"
+            invalid_path.write_bytes(b"not an index")
+            invalid = run_cli("insert", invalid_path, 1, 2)
+            self.assertEqual(invalid.returncode, 1)
+            self.assertIn("invalid index", invalid.stderr.lower())
 
 
 if __name__ == "__main__":

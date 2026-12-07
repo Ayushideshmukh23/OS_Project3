@@ -21,7 +21,7 @@ HEADER_STRUCT = struct.Struct(">8sQQ")
 NODE_STRUCT = struct.Struct(">" + "Q" * (3 + MAX_KEYS + MAX_KEYS + MAX_CHILDREN))
 
 
-@dataclass(frozen=True)
+@dataclass
 class BTreeNode:
     """The on-disk fields for one B-tree node."""
 
@@ -31,6 +31,14 @@ class BTreeNode:
     keys: Sequence[int]
     values: Sequence[int]
     children: Sequence[int]
+
+
+class IndexFormatError(ValueError):
+    """Raised when a file is not a valid Project 3 index."""
+
+
+class DuplicateKeyError(ValueError):
+    """Raised when an insertion would duplicate an existing key."""
 
 
 def _check_uint64(value: int, field_name: str) -> None:
@@ -133,11 +141,266 @@ def create_index(path: os.PathLike[str] | str) -> None:
         write_block(index_file, 0, encode_header())
 
 
+def _read_header(index_file: BinaryIO) -> tuple[int, int]:
+    try:
+        block = read_block(index_file, 0)
+    except ValueError as error:
+        raise IndexFormatError("invalid index: missing or incomplete header") from error
+    magic, root_block_id, next_block_id = HEADER_STRUCT.unpack_from(block)
+    if magic != MAGIC or any(block[HEADER_STRUCT.size :]):
+        raise IndexFormatError("invalid index: bad header")
+
+    index_file.seek(0, os.SEEK_END)
+    file_size = index_file.tell()
+    if next_block_id < 1 or file_size != next_block_id * BLOCK_SIZE:
+        raise IndexFormatError("invalid index: file size and next block ID disagree")
+    if root_block_id != 0 and not 1 <= root_block_id < next_block_id:
+        raise IndexFormatError("invalid index: root block ID is out of range")
+    return root_block_id, next_block_id
+
+
+def _write_header(index_file: BinaryIO, root_block_id: int, next_block_id: int) -> None:
+    write_block(index_file, 0, encode_header(root_block_id, next_block_id))
+
+
+def _active_pairs(node: BTreeNode) -> list[tuple[int, int]]:
+    return list(zip(node.keys[: node.key_count], node.values[: node.key_count]))
+
+
+def _active_children(node: BTreeNode) -> list[int]:
+    if node.children[0] == 0:
+        return []
+    return list(node.children[: node.key_count + 1])
+
+
+def _set_node_contents(
+    node: BTreeNode,
+    pairs: Sequence[tuple[int, int]],
+    children: Sequence[int] = (),
+) -> None:
+    if len(pairs) > MAX_KEYS:
+        raise ValueError(f"a node cannot contain more than {MAX_KEYS} keys")
+    if children and len(children) != len(pairs) + 1:
+        raise ValueError("an internal node must have one more child than key")
+    node.key_count = len(pairs)
+    node.keys = tuple(key for key, _ in pairs) + (0,) * (MAX_KEYS - len(pairs))
+    node.values = tuple(value for _, value in pairs) + (0,) * (
+        MAX_KEYS - len(pairs)
+    )
+    node.children = tuple(children) + (0,) * (MAX_CHILDREN - len(children))
+
+
+def _new_node(
+    block_id: int,
+    parent_id: int,
+    pairs: Sequence[tuple[int, int]],
+    children: Sequence[int] = (),
+) -> BTreeNode:
+    node = BTreeNode(block_id, parent_id, 0, (), (), ())
+    _set_node_contents(node, pairs, children)
+    return node
+
+
+def _read_node(index_file: BinaryIO, block_id: int) -> BTreeNode:
+    if block_id == 0:
+        raise IndexFormatError("invalid index: node points to the header block")
+    try:
+        block = read_block(index_file, block_id)
+        if any(block[NODE_STRUCT.size :]):
+            raise ValueError("nonzero node block padding")
+        node = decode_node(block)
+    except ValueError as error:
+        raise IndexFormatError(f"invalid index: cannot read node {block_id}") from error
+    if node.block_id != block_id or node.key_count > MAX_KEYS:
+        raise IndexFormatError(f"invalid index: malformed node {block_id}")
+
+    active_keys = tuple(node.keys[: node.key_count])
+    if any(left >= right for left, right in zip(active_keys, active_keys[1:])):
+        raise IndexFormatError(f"invalid index: unsorted keys in node {block_id}")
+    if any(node.keys[node.key_count :]) or any(node.values[node.key_count :]):
+        raise IndexFormatError(f"invalid index: nonzero node padding in node {block_id}")
+
+    if node.children[0] == 0:
+        if any(node.children):
+            raise IndexFormatError(f"invalid index: malformed leaf node {block_id}")
+    else:
+        child_count = node.key_count + 1
+        if any(child == 0 for child in node.children[:child_count]) or any(
+            node.children[child_count:]
+        ):
+            raise IndexFormatError(f"invalid index: malformed children in node {block_id}")
+    return node
+
+
+def _write_node(index_file: BinaryIO, node: BTreeNode) -> None:
+    write_block(index_file, node.block_id, encode_node(node))
+
+
+def _find_position(node: BTreeNode, key: int) -> int:
+    position = 0
+    while position < node.key_count and node.keys[position] < key:
+        position += 1
+    return position
+
+
+def _search_open(
+    index_file: BinaryIO, root_block_id: int, key: int
+) -> tuple[int, int] | None:
+    block_id = root_block_id
+    while block_id != 0:
+        node = _read_node(index_file, block_id)
+        position = _find_position(node, key)
+        if position < node.key_count and node.keys[position] == key:
+            return node.keys[position], node.values[position]
+        if node.children[0] == 0:
+            return None
+        block_id = node.children[position]
+        del node
+    return None
+
+
+def search_index(path: os.PathLike[str] | str, key: int) -> tuple[int, int] | None:
+    """Find a key while loading only one node at a time."""
+
+    _check_uint64(key, "key")
+    with open(path, "rb") as index_file:
+        root_block_id, _ = _read_header(index_file)
+        return _search_open(index_file, root_block_id, key)
+
+
+def _split_child(
+    index_file: BinaryIO,
+    parent: BTreeNode,
+    child: BTreeNode,
+    child_position: int,
+    sibling_block_id: int,
+) -> tuple[int, int]:
+    """Split a full child while keeping no more than three nodes live."""
+
+    if parent.key_count >= MAX_KEYS or child.key_count != MAX_KEYS:
+        raise ValueError("split requires a non-full parent and full child")
+    if parent.children[child_position] != child.block_id:
+        raise IndexFormatError("invalid index: parent/child link mismatch")
+
+    child_pairs = _active_pairs(child)
+    child_children = _active_children(child)
+    promoted_key, promoted_value = child_pairs[9]
+    left_children = child_children[:10] if child_children else ()
+    right_children = child_children[10:] if child_children else ()
+
+    _set_node_contents(child, child_pairs[:9], left_children)
+    sibling = _new_node(
+        sibling_block_id, parent.block_id, child_pairs[10:], right_children
+    )
+    child.parent_id = parent.block_id
+
+    parent_pairs = _active_pairs(parent)
+    parent_children = _active_children(parent)
+    parent_pairs.insert(child_position, (promoted_key, promoted_value))
+    parent_children.insert(child_position + 1, sibling_block_id)
+    _set_node_contents(parent, parent_pairs, parent_children)
+
+    _write_node(index_file, child)
+    _write_node(index_file, sibling)
+    del sibling
+
+    # Parent and left child remain live; each moved child is the third node.
+    for moved_child_id in right_children:
+        moved_child = _read_node(index_file, moved_child_id)
+        moved_child.parent_id = sibling_block_id
+        _write_node(index_file, moved_child)
+        del moved_child
+
+    _write_node(index_file, parent)
+    return promoted_key, sibling_block_id
+
+
+def insert_index(path: os.PathLike[str] | str, key: int, value: int) -> None:
+    """Insert a unique key/value pair using top-down degree-10 B-tree splits."""
+
+    _check_uint64(key, "key")
+    _check_uint64(value, "value")
+    with open(path, "r+b") as index_file:
+        root_block_id, next_block_id = _read_header(index_file)
+
+        # Assumption: duplicate keys are errors, and leave the index unchanged.
+        if _search_open(index_file, root_block_id, key) is not None:
+            raise DuplicateKeyError(f"key {key} already exists")
+
+        if root_block_id == 0:
+            root = _new_node(next_block_id, 0, [(key, value)])
+            _write_node(index_file, root)
+            _write_header(index_file, root.block_id, next_block_id + 1)
+            return
+
+        current = _read_node(index_file, root_block_id)
+        if current.key_count == MAX_KEYS:
+            new_root = _new_node(next_block_id, 0, [], [current.block_id])
+            next_block_id += 1
+            _, sibling_block_id = _split_child(
+                index_file, new_root, current, 0, next_block_id
+            )
+            next_block_id += 1
+            root_block_id = new_root.block_id
+            _write_header(index_file, root_block_id, next_block_id)
+
+            position = _find_position(new_root, key)
+            if position == 1:
+                next_node = _read_node(index_file, sibling_block_id)
+            else:
+                next_node = current
+            if next_node is not current:
+                del current
+            del new_root
+            current = next_node
+
+        while current.children[0] != 0:
+            position = _find_position(current, key)
+            child = _read_node(index_file, current.children[position])
+            if child.key_count == MAX_KEYS:
+                promoted_key, sibling_block_id = _split_child(
+                    index_file, current, child, position, next_block_id
+                )
+                next_block_id += 1
+                _write_header(index_file, root_block_id, next_block_id)
+                if key > promoted_key:
+                    next_node = _read_node(index_file, sibling_block_id)
+                    del child
+                else:
+                    next_node = child
+            else:
+                next_node = child
+            del current
+            current = next_node
+
+        leaf_pairs = _active_pairs(current)
+        leaf_pairs.insert(_find_position(current, key), (key, value))
+        _set_node_contents(current, leaf_pairs)
+        _write_node(index_file, current)
+
+
+def _uint64_argument(text: str) -> int:
+    try:
+        value = int(text, 10)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("must be a base-10 integer") from error
+    if not 0 <= value < 1 << 64:
+        raise argparse.ArgumentTypeError("must be between 0 and 18446744073709551615")
+    return value
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="project3.py")
     subparsers = parser.add_subparsers(dest="command", required=True)
     create_parser = subparsers.add_parser("create", help="create a new index file")
     create_parser.add_argument("index_file", type=Path)
+    insert_parser = subparsers.add_parser("insert", help="insert a key/value pair")
+    insert_parser.add_argument("index_file", type=Path)
+    insert_parser.add_argument("key", type=_uint64_argument)
+    insert_parser.add_argument("value", type=_uint64_argument)
+    search_parser = subparsers.add_parser("search", help="search for a key")
+    search_parser.add_argument("index_file", type=Path)
+    search_parser.add_argument("key", type=_uint64_argument)
     return parser
 
 
@@ -152,6 +415,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         except OSError as error:
             print(f"error: could not create {args.index_file}: {error}", file=sys.stderr)
             return 1
+        return 0
+    if args.command == "insert":
+        try:
+            insert_index(args.index_file, args.key, args.value)
+        except (DuplicateKeyError, IndexFormatError, OSError) as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 1
+        return 0
+    if args.command == "search":
+        try:
+            result = search_index(args.index_file, args.key)
+        except (IndexFormatError, OSError) as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 1
+        if result is None:
+            print(f"key {args.key} not found")
+            return 1
+        print(f"{result[0]} {result[1]}")
         return 0
     return 2
 
