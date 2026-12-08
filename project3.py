@@ -4,12 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import os
 import struct
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Sequence
+from typing import BinaryIO, Iterator, Sequence, TextIO
 
 
 BLOCK_SIZE = 512
@@ -39,6 +40,10 @@ class IndexFormatError(ValueError):
 
 class DuplicateKeyError(ValueError):
     """Raised when an insertion would duplicate an existing key."""
+
+
+class CSVInputError(ValueError):
+    """Raised when a load input row is malformed."""
 
 
 def _check_uint64(value: int, field_name: str) -> None:
@@ -379,6 +384,111 @@ def insert_index(path: os.PathLike[str] | str, key: int, value: int) -> None:
         _write_node(index_file, current)
 
 
+def _iter_pairs_open(
+    index_file: BinaryIO, root_block_id: int
+) -> Iterator[tuple[int, int]]:
+    """Traverse in order using block ID/position frames instead of live ancestors."""
+
+    if root_block_id == 0:
+        return
+    stack = [(root_block_id, 0)]
+    while stack:
+        block_id, position = stack.pop()
+        node = _read_node(index_file, block_id)
+        if node.children[0] == 0:
+            if position >= node.key_count:
+                del node
+                continue
+            pair = (node.keys[position], node.values[position])
+            if position + 1 < node.key_count:
+                stack.append((block_id, position + 1))
+            del node
+            yield pair
+            continue
+
+        # Internal-node positions alternate child, key, child, key, ... child.
+        key_position, is_key = divmod(position, 2)
+        if is_key:
+            pair = (node.keys[key_position], node.values[key_position])
+            stack.append((block_id, position + 1))
+            del node
+            yield pair
+        else:
+            child_block_id = node.children[key_position]
+            if key_position < node.key_count:
+                stack.append((block_id, position + 1))
+            stack.append((child_block_id, 0))
+            del node
+
+
+def iter_index_pairs(path: os.PathLike[str] | str) -> Iterator[tuple[int, int]]:
+    """Yield all stored pairs in ascending key order without caching nodes."""
+
+    with open(path, "rb") as index_file:
+        root_block_id, _ = _read_header(index_file)
+        yield from _iter_pairs_open(index_file, root_block_id)
+
+
+def print_index(path: os.PathLike[str] | str, output: TextIO = sys.stdout) -> None:
+    """Print pairs as comma-separated key,value lines in ascending order."""
+
+    for key, value in iter_index_pairs(path):
+        print(f"{key},{value}", file=output)
+
+
+def extract_index(
+    index_path: os.PathLike[str] | str, output_path: os.PathLike[str] | str
+) -> None:
+    """Stream sorted pairs to a new headerless CSV file."""
+
+    with open(index_path, "rb") as index_file:
+        root_block_id, _ = _read_header(index_file)
+        with open(output_path, "x", encoding="utf-8", newline="") as output_file:
+            writer = csv.writer(output_file, lineterminator="\n")
+            for pair in _iter_pairs_open(index_file, root_block_id):
+                writer.writerow(pair)
+
+
+def _parse_csv_uint64(text: str, row_number: int, field_name: str) -> int:
+    if not text or any(character < "0" or character > "9" for character in text):
+        raise CSVInputError(
+            f"row {row_number}: {field_name} must be an unsigned base-10 integer"
+        )
+    value = int(text, 10)
+    if value >= 1 << 64:
+        raise CSVInputError(
+            f"row {row_number}: {field_name} exceeds the unsigned 64-bit maximum"
+        )
+    return value
+
+
+def load_index(
+    index_path: os.PathLike[str] | str, input_path: os.PathLike[str] | str
+) -> None:
+    """Read and insert one validated key,value CSV row at a time."""
+
+    # Validate even when the CSV is empty, then reuse insert_index for each row.
+    with open(index_path, "rb") as index_file:
+        _read_header(index_file)
+
+    with open(input_path, "r", encoding="utf-8", newline="") as input_file:
+        reader = csv.reader(input_file, strict=True)
+        try:
+            for row_number, row in enumerate(reader, start=1):
+                if len(row) != 2:
+                    raise CSVInputError(
+                        f"row {row_number}: expected exactly two CSV fields"
+                    )
+                key = _parse_csv_uint64(row[0].strip(), row_number, "key")
+                value = _parse_csv_uint64(row[1].strip(), row_number, "value")
+                try:
+                    insert_index(index_path, key, value)
+                except DuplicateKeyError as error:
+                    raise DuplicateKeyError(f"row {row_number}: {error}") from error
+        except csv.Error as error:
+            raise CSVInputError(f"malformed CSV near row {reader.line_num}: {error}") from error
+
+
 def _uint64_argument(text: str) -> int:
     try:
         value = int(text, 10)
@@ -401,6 +511,16 @@ def _build_parser() -> argparse.ArgumentParser:
     search_parser = subparsers.add_parser("search", help="search for a key")
     search_parser.add_argument("index_file", type=Path)
     search_parser.add_argument("key", type=_uint64_argument)
+    load_parser = subparsers.add_parser("load", help="load key,value CSV rows")
+    load_parser.add_argument("index_file", type=Path)
+    load_parser.add_argument("input_csv", type=Path)
+    print_parser = subparsers.add_parser("print", help="print all key,value pairs")
+    print_parser.add_argument("index_file", type=Path)
+    extract_parser = subparsers.add_parser(
+        "extract", help="extract all pairs to a new CSV file"
+    )
+    extract_parser.add_argument("index_file", type=Path)
+    extract_parser.add_argument("output_csv", type=Path)
     return parser
 
 
@@ -433,6 +553,36 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"key {args.key} not found")
             return 1
         print(f"{result[0]} {result[1]}")
+        return 0
+    if args.command == "load":
+        try:
+            load_index(args.index_file, args.input_csv)
+        except (
+            CSVInputError,
+            DuplicateKeyError,
+            IndexFormatError,
+            OSError,
+            UnicodeError,
+        ) as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 1
+        return 0
+    if args.command == "print":
+        try:
+            print_index(args.index_file)
+        except (IndexFormatError, OSError) as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 1
+        return 0
+    if args.command == "extract":
+        try:
+            extract_index(args.index_file, args.output_csv)
+        except FileExistsError:
+            print(f"error: {args.output_csv} already exists", file=sys.stderr)
+            return 1
+        except (IndexFormatError, OSError) as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 1
         return 0
     return 2
 

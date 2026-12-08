@@ -237,5 +237,182 @@ class InsertSearchTests(unittest.TestCase):
             self.assertIn("invalid index", invalid.stderr.lower())
 
 
+class LoadPrintExtractTests(unittest.TestCase):
+    def test_split_load_print_extract_and_reload_across_cli_invocations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory_path = Path(directory)
+            index_path = directory_path / "loaded.bin"
+            input_path = directory_path / "input.csv"
+            output_path = directory_path / "output.csv"
+            reloaded_path = directory_path / "reloaded.bin"
+            keys = list(range(400))
+            out_of_order = keys[::2] + keys[1::2]
+            input_path.write_text(
+                "".join(f"{key},{key * 11}\n" for key in out_of_order),
+                encoding="utf-8",
+            )
+            expected_lines = [f"{key},{key * 11}" for key in keys]
+
+            self.assertEqual(run_cli("create", index_path).returncode, 0)
+            loaded = run_cli("load", index_path, input_path)
+            self.assertEqual(loaded.returncode, 0, loaded.stderr)
+
+            printed = run_cli("print", index_path)
+            self.assertEqual(printed.returncode, 0, printed.stderr)
+            self.assertEqual(printed.stdout.splitlines(), expected_lines)
+            with index_path.open("rb") as index_file:
+                root_id, _ = project3._read_header(index_file)
+                root = project3._read_node(index_file, root_id)
+                promoted_keys = tuple(root.keys[: root.key_count])
+                self.assertGreaterEqual(root.key_count, 1)
+            for key in promoted_keys:
+                self.assertEqual(printed.stdout.splitlines().count(f"{key},{key * 11}"), 1)
+            promoted = run_cli("search", index_path, 9)
+            self.assertEqual(promoted.returncode, 0, promoted.stderr)
+            self.assertEqual(promoted.stdout.strip(), "9 99")
+
+            extracted = run_cli("extract", index_path, output_path)
+            self.assertEqual(extracted.returncode, 0, extracted.stderr)
+            self.assertEqual(output_path.read_text(encoding="utf-8").splitlines(), expected_lines)
+
+            self.assertEqual(run_cli("create", reloaded_path).returncode, 0)
+            reloaded = run_cli("load", reloaded_path, output_path)
+            self.assertEqual(reloaded.returncode, 0, reloaded.stderr)
+            reprinted = run_cli("print", reloaded_path)
+            self.assertEqual(reprinted.returncode, 0, reprinted.stderr)
+            self.assertEqual(reprinted.stdout.splitlines(), expected_lines)
+
+    def test_empty_tree_and_empty_input(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory_path = Path(directory)
+            index_path = directory_path / "empty.bin"
+            input_path = directory_path / "empty-input.csv"
+            output_path = directory_path / "empty-output.csv"
+            input_path.write_text("", encoding="utf-8")
+
+            self.assertEqual(run_cli("create", index_path).returncode, 0)
+            loaded = run_cli("load", index_path, input_path)
+            printed = run_cli("print", index_path)
+            extracted = run_cli("extract", index_path, output_path)
+
+            self.assertEqual(loaded.returncode, 0, loaded.stderr)
+            self.assertEqual(printed.returncode, 0, printed.stderr)
+            self.assertEqual(printed.stdout, "")
+            self.assertEqual(extracted.returncode, 0, extracted.stderr)
+            self.assertEqual(output_path.read_bytes(), b"")
+
+    def test_load_reports_missing_and_malformed_inputs(self):
+        malformed_rows = (
+            "1\n",
+            "1,2,3\n",
+            "-1,2\n",
+            "1,-2\n",
+            "one,2\n",
+            f"{1 << 64},2\n",
+            f"1,{1 << 64}\n",
+            "1,\n",
+            '"1,2\n',
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            directory_path = Path(directory)
+            missing_index = directory_path / "missing-index.bin"
+            missing_csv = directory_path / "missing.csv"
+
+            no_index = run_cli("load", missing_index, missing_csv)
+            self.assertEqual(no_index.returncode, 1)
+            self.assertIn("error", no_index.stderr.lower())
+
+            for case_number, row in enumerate(malformed_rows):
+                index_path = directory_path / f"index-{case_number}.bin"
+                input_path = directory_path / f"input-{case_number}.csv"
+                self.assertEqual(run_cli("create", index_path).returncode, 0)
+                input_path.write_text(row, encoding="utf-8")
+                result = run_cli("load", index_path, input_path)
+                self.assertEqual(result.returncode, 1, row)
+                self.assertIn("error", result.stderr.lower())
+
+            valid_index = directory_path / "valid.bin"
+            self.assertEqual(run_cli("create", valid_index).returncode, 0)
+            missing_input = run_cli("load", valid_index, missing_csv)
+            self.assertEqual(missing_input.returncode, 1)
+            self.assertIn("error", missing_input.stderr.lower())
+
+            invalid_utf8 = directory_path / "invalid-utf8.csv"
+            invalid_utf8.write_bytes(b"1,2\n\xff")
+            invalid_encoding = run_cli("load", valid_index, invalid_utf8)
+            self.assertEqual(invalid_encoding.returncode, 1)
+            self.assertIn("error", invalid_encoding.stderr.lower())
+
+    def test_load_accepts_unsigned_64_bit_boundaries_in_both_fields(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory_path = Path(directory)
+            index_path = directory_path / "index.bin"
+            input_path = directory_path / "boundaries.csv"
+            maximum = (1 << 64) - 1
+            input_path.write_text(f"0,{maximum}\n{maximum},0\n", encoding="utf-8")
+
+            self.assertEqual(run_cli("create", index_path).returncode, 0)
+            loaded = run_cli("load", index_path, input_path)
+            printed = run_cli("print", index_path)
+
+            self.assertEqual(loaded.returncode, 0, loaded.stderr)
+            self.assertEqual(printed.returncode, 0, printed.stderr)
+            self.assertEqual(
+                printed.stdout.splitlines(), [f"0,{maximum}", f"{maximum},0"]
+            )
+
+    def test_load_duplicate_matches_insert_behavior(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory_path = Path(directory)
+            index_path = directory_path / "index.bin"
+            input_path = directory_path / "duplicate.csv"
+            self.assertEqual(run_cli("create", index_path).returncode, 0)
+            self.assertEqual(run_cli("insert", index_path, 5, 50).returncode, 0)
+            input_path.write_text("5,500\n", encoding="utf-8")
+            before = index_path.read_bytes()
+
+            result = run_cli("load", index_path, input_path)
+
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("already exists", result.stderr)
+            self.assertEqual(index_path.read_bytes(), before)
+
+    def test_extract_refuses_to_overwrite_existing_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory_path = Path(directory)
+            index_path = directory_path / "index.bin"
+            output_path = directory_path / "existing.csv"
+            original = b"do not replace\n"
+            self.assertEqual(run_cli("create", index_path).returncode, 0)
+            self.assertEqual(run_cli("insert", index_path, 1, 10).returncode, 0)
+            output_path.write_bytes(original)
+
+            result = run_cli("extract", index_path, output_path)
+
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("already exists", result.stderr)
+            self.assertEqual(output_path.read_bytes(), original)
+
+    def test_print_and_extract_report_missing_or_invalid_indexes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            directory_path = Path(directory)
+            missing_path = directory_path / "missing.bin"
+            output_path = directory_path / "should-not-exist.csv"
+
+            printed = run_cli("print", missing_path)
+            extracted = run_cli("extract", missing_path, output_path)
+            self.assertEqual(printed.returncode, 1)
+            self.assertIn("error", printed.stderr.lower())
+            self.assertEqual(extracted.returncode, 1)
+            self.assertIn("error", extracted.stderr.lower())
+            self.assertFalse(output_path.exists())
+
+            invalid_path = directory_path / "invalid.bin"
+            invalid_path.write_bytes(b"bad index")
+            invalid = run_cli("print", invalid_path)
+            self.assertEqual(invalid.returncode, 1)
+            self.assertIn("invalid index", invalid.stderr.lower())
+
+
 if __name__ == "__main__":
     unittest.main()
