@@ -15,3 +15,7 @@ Goal: implement validated `insert` and `search` commands for the degree-10 on-di
 ## 2026-12-07 14:50:34 CST — End
 
 Implemented `insert` and `search` with top-down root, leaf, and non-root internal splits; header allocation and moved-child parent IDs stay synchronized while at most three nodes are live. All 12 unit tests passed, including the five original tests, split structure, separate CLI persistence, errors, and uint64 boundaries; a 1,000-key randomized stress check and compilation/whitespace checks also passed. The assignment files did not specify duplicate handling, so duplicates are rejected without changing the index. No known defects remain in this scope; `load`, `print`, and `extract` are intentionally next-session work.
+
+## 2026-12-08 12:20:11 CST — Start
+
+Goal: finish and test `load`, `print`, and `extract`, sharing a streaming in-order traversal that preserves the three-node limit and includes promoted keys. I will verify all six commands across separate processes and will not create the submission ZIP.
