@@ -19,3 +19,7 @@ Implemented `insert` and `search` with top-down root, leaf, and non-root interna
 ## 2026-12-08 12:20:11 CST — Start
 
 Goal: finish and test `load`, `print`, and `extract`, sharing a streaming in-order traversal that preserves the three-node limit and includes promoted keys. I will verify all six commands across separate processes and will not create the submission ZIP.
+
+## 2026-12-08 12:24:17 CST — End
+
+Implemented streaming `load`, sorted `print`, and exclusive-create `extract`; print and extract share an in-order traversal that stores only block IDs and positions and releases each node before descent or output. All 19 tests passed across all six CLI commands, including a 400-row split-producing CSV, promoted keys, extract/reload, empty and malformed inputs, duplicates, overwrite refusal, and uint64 limits; compilation and whitespace checks passed. With no instructor `testing.sh` or reference implementation in the repository, exact instructor compatibility remains unverified, so print uses documented `key,value` lines. No submission ZIP was created.
